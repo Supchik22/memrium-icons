@@ -2354,20 +2354,9 @@ impl Editor {
 
         // the settings scroll under the header
         let list = [area[0] + 1.0, top, area[2] - 1.0, area[1] + area[3] - top];
-        let max_scroll = (self.panel_h - list[3] + 12.0).max(0.0);
-        if ui.scroll != 0.0 && inside(ui.mouse, list) {
-            self.scroll_ins += ui.scroll;
-        }
-        self.scroll_ins = self.scroll_ins.clamp(0.0, max_scroll);
-        let off = ui.ease(9_003, self.scroll_ins, 18.0);
-        // what is scrolled out of the list takes no clicks
-        let (mouse, click) = (ui.mouse, ui.click);
-        if !inside(ui.mouse, list) {
-            ui.mouse = [-1000.0; 2];
-            ui.click = false;
-        }
-        ui.push_clip(list);
-        let mut f = chebrium::form::Form::new(x, list[1] + 14.0 - off, cw, 36.0);
+        // (what is scrolled out of the list takes no clicks: the fence)
+        let page = chebrium::widgets::scroll_area(ui, list, self.panel_h + 12.0, &mut self.scroll_ins).fence(ui);
+        let mut f = chebrium::form::Form::new(x, list[1] + 14.0 - page.offset, cw, 36.0);
         let start = f.y;
 
         // options of the tool
@@ -2656,9 +2645,7 @@ impl Editor {
             f.skip(36.0);
         }
         self.panel_h = f.y - start + 40.0;
-        ui.pop_clip();
-        ui.mouse = mouse;
-        ui.click = click;
+        page.end(ui);
         let _ = reset_link;
         want
     }

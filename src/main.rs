@@ -15,6 +15,7 @@ use chebrium::form::Form;
 use chebrium::input::KeyMods;
 use chebrium::picture::Pic;
 use chebrium::ui::{inside, Cursor, Ui};
+use chebrium::widgets::{self, fit};
 use memrium_de::apps::{self, IconIndex};
 use memrium_de::colour::{hsv_to_rgb, parse_hex, rgb_to_hsv, to_hex};
 use memrium_de::icondoc::{self, Patchable, Appearance, Background, Blend, Drop, FillKind, Blobs, Glass, GlassMode, Gradient, IconDoc, Kind, Props, ShadowKind, Shape};
@@ -197,6 +198,15 @@ struct Composer {
     query: String,
     /// 0 the layers of the icon, 1 the applications to pick from
     left_tab: usize,
+    /// the Icons tab lists 0 the installed applications, 1 every icon of the pack
+    icon_set: usize,
+    /// every icon of the pack, listed on first use
+    all: Option<(Vec<Entry>, IconIndex)>,
+    /// the name of a new icon is being asked for
+    naming: bool,
+    /// the PNG of an icon with no vector picture, shown faintly under the drawing to trace
+    stencil: Option<Arc<Pic>>,
+    new_name: String,
     list_scroll: f32,
     tree_scroll: f32,
     insp_scroll: f32,
@@ -301,17 +311,6 @@ fn page_color(dark: bool) -> [f32; 3] {
 
 fn card_color(dark: bool) -> [f32; 3] {
     if dark { [0.165, 0.165, 0.178] } else { [1.0, 1.0, 1.0] }
-}
-
-fn fit(ui: &mut Ui<'_>, text: &str, size: f32, bold: bool, max: f32) -> String {
-    if ui.measure_raw(text, size, bold) <= max {
-        return text.to_string();
-    }
-    let mut s = text.to_string();
-    while !s.is_empty() && ui.measure_raw(&format!("{s}…"), size, bold) > max {
-        s.pop();
-    }
-    format!("{s}…")
 }
 
 /// The outline of a drawn shape (its alpha), in `colour`, with a faint wash inside: the picture that marks the selection.
@@ -508,6 +507,11 @@ impl Composer {
             entries,
             query: String::new(),
             left_tab: 0,
+            icon_set: 0,
+            all: None,
+            naming: false,
+            stencil: None,
+            new_name: String::new(),
             list_scroll: 0.0,
             tree_scroll: 0.0,
             insp_scroll: 0.0,
@@ -612,16 +616,68 @@ impl Composer {
 
     // ------------------------------------------------------------------------------------------------ the document
 
+    /// Every icon of the pack (listed once, on first use).
+    fn ensure_all(&mut self) {
+        if self.all.is_none() {
+            let index = IconIndex::build_pack_all(SOURCE_THEME);
+            let entries = index.names().iter().map(|n| Entry { name: n.clone(), icon: n.clone() }).collect();
+            self.all = Some((entries, index));
+        }
+    }
+
+    /// Start an icon of no pack: an empty document called `name`, with a drawing to begin on.
+    fn new_icon(&mut self, name: &str) {
+        let name: String = name.trim().to_lowercase().chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' }).collect();
+        let name = name.trim_matches('-').to_string();
+        if name.is_empty() {
+            self.note = "Give the icon a name.".to_string();
+            return;
+        }
+        if icondoc::doc_path(&name).exists() {
+            self.note = format!("There already is an icon called {name}; it is opened.");
+            self.open(&name);
+            return;
+        }
+        self.flush();
+        self.doc = Some(IconDoc::new(&name));
+        self.note = format!("New icon {name}. It is used by programs that ask for an icon of that name.");
+        self.sel = None;
+        self.also.clear();
+        self.collapsed.clear();
+        self.undo.clear();
+        self.redo.clear();
+        self.pending = None;
+        self.shown = None;
+        self.grid = None;
+        self.grid_sent = None;
+        self.outline = None;
+        self.thumbs.clear();
+        self.picker = None;
+        self.vec_layer = None;
+        self.stencil = None;
+        self.version += 1;
+        self.sent = None;
+        self.left_tab = 0;
+        self.naming = false;
+        self.new_name.clear();
+        self.start_drawing(vector::Tool::Rect);
+    }
+
     /// Open the document of icon `name`: the saved one, or a new one made from the icon's SVG.
     fn open(&mut self, name: &str) {
         self.flush();
         let path = icondoc::doc_path(name);
+        let mut stencil: Option<Arc<Pic>> = None;
         let doc = if path.exists() {
             icondoc::load(&path).map_err(|e| format!("Cannot open {name}: {e}"))
         } else {
-            match self.index.find(name, 128) {
+            let found = self.index.find(name, 128).or_else(|| self.all.as_ref().and_then(|(_, i)| i.find(name, 128)));
+            match found {
                 Some(p) if p.extension().is_some_and(|e| e == "svg") => std::fs::read_to_string(&p).map_err(|e| e.to_string()).and_then(|t| import_svg(name, &t)),
-                Some(_) => Err("This icon is a PNG, so it has no shapes to make layers of.".to_string()),
+                // a bitmap has no shapes to make layers of: begin an empty drawing and trace the bitmap
+                Some(_) => {
+                    Ok(IconDoc::new(name))
+                }
                 None => Err(format!("No icon called {name} was found.")),
             }
         };
@@ -634,6 +690,16 @@ impl Composer {
                 self.note = e;
                 return;
             }
+        }
+        // an icon that is only a bitmap: its picture is the stencil, saved drawing or not
+        let bitmap = self.index.find(name, 128).or_else(|| self.all.as_ref().and_then(|(_, i)| i.find(name, 128))).is_some_and(|p| p.extension().is_some_and(|e| e != "svg"));
+        if bitmap {
+            stencil = self.index.load(name, 256).or_else(|| self.all.as_ref().and_then(|(_, i)| i.load(name, 256))).map(|img| Arc::new(Pic::from_rgba(256, 256, img.as_raw())));
+        }
+        let trace = stencil.is_some() && self.doc.as_ref().is_some_and(|d| d.nodes.is_empty());
+        self.stencil = stencil;
+        if trace {
+            self.note = format!("{name} is only a bitmap: its picture lies under the drawing to trace it.");
         }
         self.sel = None;
         self.also.clear();
@@ -651,6 +717,10 @@ impl Composer {
         self.insp_scroll = 0.0;
         self.version += 1;
         self.sent = None;
+        if trace {
+            self.vec_layer = None;
+            self.start_drawing(vector::Tool::Pen);
+        }
     }
 
     /// The document changed.
@@ -852,6 +922,9 @@ impl Composer {
             ui.click = false;
         }
         ui.push_clip(area);
+        if let Some(pic) = &self.stencil {
+            ui.picture([centre[0] - side / 2.0, centre[1] - side / 2.0, side, side], pic, [0.0, 0.0, 256.0, 256.0], 0.45);
+        }
         self.vec.frame(ui, area, self.px_scale.max(1.0), centre, side);
         ui.pop_clip();
         ui.mouse = m;
@@ -1135,7 +1208,7 @@ impl Composer {
         if let Some(p) = self.sources.get(icon) {
             return p.clone();
         }
-        let pic = self.index.load(icon, 64).map(|img| Arc::new(Pic::from_rgba(64, 64, img.as_raw())));
+        let pic = self.index.load(icon, 64).or_else(|| self.all.as_ref().and_then(|(_, i)| i.load(icon, 64))).map(|img| Arc::new(Pic::from_rgba(64, 64, img.as_raw())));
         self.sources.insert(icon.to_string(), pic.clone());
         pic
     }
@@ -1159,35 +1232,68 @@ impl Composer {
 
     fn draw_apps(&mut self, ui: &mut Ui<'_>, area: [f32; 4]) {
         let (ink, accent) = (ui.ink, ui.accent);
+        // which icons: those of the installed applications, or every icon of the pack; and a button for an icon from nothing
+        let mut set = self.icon_set;
+        if ui.segmented([area[0] + 12.0, area[1], area[2] - 24.0, 28.0], &["Applications", "All of Papirus"], &mut set) {
+            self.icon_set = set;
+            self.list_scroll = 0.0;
+        }
+        if self.icon_set == 1 {
+            self.ensure_all();
+        }
+        let mut area = [area[0], area[1] + 38.0, area[2], area[3] - 38.0];
+        if self.naming {
+            let mut name = self.new_name.clone();
+            ui.push_clip([area[0] + 9.0, area[1] - 3.0, area[2] - 18.0, 36.0]);
+            let committed = ui.text_field([area[0] + 12.0, area[1], area[2] - 24.0, 30.0], "new-icon-name", &mut name);
+            ui.pop_clip();
+            if name.is_empty() {
+                ui.text(area[0] + 24.0, area[1] + 20.0, "Name of the new icon", 12.5, false, ink, 0.4, Align::Left);
+            }
+            self.new_name = name;
+            let half = (area[2] - 30.0) / 2.0;
+            let create = ui.button([area[0] + 12.0, area[1] + 36.0, half, 28.0], "Create", true);
+            let cancel = ui.button([area[0] + 18.0 + half, area[1] + 36.0, half, 28.0], "Cancel", false);
+            if cancel {
+                self.naming = false;
+            } else if create || (committed && !self.new_name.trim().is_empty()) {
+                let n = self.new_name.clone();
+                self.new_icon(&n);
+                return;
+            }
+            area = [area[0], area[1] + 74.0, area[2], area[3] - 74.0];
+        } else if ui.button([area[0] + 12.0, area[1], area[2] - 24.0, 28.0], "New icon from scratch…", false) {
+            self.naming = true;
+            self.new_name.clear();
+            area = [area[0], area[1] + 38.0, area[2], area[3] - 38.0];
+        } else {
+            area = [area[0], area[1] + 38.0, area[2], area[3] - 38.0];
+        }
         let mut q = self.query.clone();
         ui.push_clip([area[0] + 9.0, area[1] - 3.0, area[2] - 18.0, 36.0]);
         ui.text_field([area[0] + 12.0, area[1], area[2] - 24.0, 30.0], "search", &mut q);
         ui.pop_clip();
         if q.is_empty() {
-            ui.text(area[0] + 24.0, area[1] + 20.0, "Search applications", 12.5, false, ink, 0.4, Align::Left);
+            ui.text(area[0] + 24.0, area[1] + 20.0, if self.icon_set == 1 { "Search icons" } else { "Search applications" }, 12.5, false, ink, 0.4, Align::Left);
         }
         self.query = q;
         let list = [area[0], area[1] + 40.0, area[2], area[3] - 40.0];
         let ql = self.query.trim().to_lowercase();
-        let rows: Vec<usize> = (0..self.entries.len()).filter(|&i| ql.is_empty() || self.entries[i].name.to_lowercase().contains(&ql) || self.entries[i].icon.to_lowercase().contains(&ql)).collect();
+        let all_set = self.icon_set == 1 && self.all.is_some();
+        let list_of: &[Entry] = if all_set { &self.all.as_ref().expect("listed").0 } else { &self.entries };
+        let rows: Vec<usize> = (0..list_of.len()).filter(|&i| ql.is_empty() || list_of[i].name.to_lowercase().contains(&ql) || list_of[i].icon.to_lowercase().contains(&ql)).collect();
         const H: f32 = 44.0;
-        let max_scroll = (rows.len() as f32 * H + 8.0 - list[3]).max(0.0);
-        if ui.scroll != 0.0 && inside(ui.mouse, list) {
-            self.list_scroll += ui.scroll;
-        }
-        self.list_scroll = self.list_scroll.clamp(0.0, max_scroll);
-        let scroll = ui.ease(9_001, self.list_scroll, 18.0);
         let saved: HashSet<String> = icondoc::saved_names().into_iter().collect();
         let current = self.doc.as_ref().map(|d| d.name.clone());
-        ui.push_clip(list);
-        let first = (scroll / H).floor().max(0.0) as usize;
-        let last = (((scroll + list[3]) / H).ceil() as usize + 1).min(rows.len());
+        let view = widgets::scroll_area(ui, list, rows.len() as f32 * H + 8.0, &mut self.list_scroll);
+        let shown = view.rows(H, rows.len());
         let mut open = None;
-        for (k, &i) in rows.iter().enumerate().take(last).skip(first) {
-            let (name, icon) = (self.entries[i].name.clone(), self.entries[i].icon.clone());
-            let r = [list[0] + 6.0, list[1] - scroll + 4.0 + k as f32 * H, list[2] - 12.0, H - 2.0];
+        for (k, &i) in rows.iter().enumerate().take(shown.end).skip(shown.start) {
+            let list_of: &[Entry] = if all_set { &self.all.as_ref().expect("listed").0 } else { &self.entries };
+            let (name, icon) = (list_of[i].name.clone(), list_of[i].icon.clone());
+            let r = [list[0] + 6.0, view.y(4.0 + k as f32 * H), list[2] - 12.0, H - 2.0];
             let on = current.as_deref() == Some(icon.as_str());
-            let hov = ui.hit(r) && inside(ui.mouse, list);
+            let hov = view.hit(ui, r);
             if on {
                 ui.fill(r, 10.0, accent, 0.20);
             } else if hov {
@@ -1205,7 +1311,7 @@ impl Composer {
                 open = Some(icon);
             }
         }
-        ui.pop_clip();
+        view.end(ui);
         if let Some(icon) = open {
             self.open(&icon);
             self.left_tab = 0;
@@ -1221,12 +1327,9 @@ impl Composer {
         let list = [area[0], area[1], area[2], area[3] - tools_h];
         let content = (rows.len() as f32 + 1.0) * ROW_H + 12.0;
         let max_scroll = (content - list[3]).max(0.0);
-        if ui.scroll != 0.0 && inside(ui.mouse, list) {
-            self.tree_scroll += ui.scroll;
-        }
         self.tree_scroll = self.tree_scroll.clamp(0.0, max_scroll);
-        let scroll = ui.ease(9_004, self.tree_scroll, 18.0);
-        ui.push_clip(list);
+        let view = widgets::scroll_area(ui, list, content, &mut self.tree_scroll);
+        let scroll = view.offset;
         // (id, eye pressed, fold pressed)
         let mut click_row: Option<(u32, bool, bool)> = None;
         // while a layer is dragged: the list scrolls when it is near an edge, and the place it would land is found as the rows go by
@@ -1264,7 +1367,7 @@ impl Composer {
                 }
             }
             let on = self.sel == Some(Sel::Node(row.id)) || self.also.contains(&row.id);
-            let hov = ui.hit(r) && inside(ui.mouse, list);
+            let hov = view.hit(ui, r);
             if on {
                 ui.fill(r, 8.0, accent, 0.22);
             } else if hov {
@@ -1286,7 +1389,7 @@ impl Composer {
             let label = fit(ui, &row.name, 12.5, false, r[2] - (tx - r[0]) - 62.0);
             ui.text_raw(tx + 32.0, r[1] + 19.0, &label, 12.5, false, ink, 0.92 * dim, Align::Left);
             let eye = [r[0] + r[2] - 30.0, r[1], 26.0, r[3]];
-            let eye_hov = ui.hit(eye) && inside(ui.mouse, list);
+            let eye_hov = view.hit(ui, eye);
             ui.glyph(eye[0] + 13.0, eye[1] + eye[3] / 2.0, 14.0, if row.shown { "eye" } else { "eye-off" }, ink, if eye_hov { 0.95 } else if row.shown { 0.5 } else { 0.8 });
             if ui.click && hov {
                 if eye_hov {
@@ -1306,7 +1409,7 @@ impl Composer {
         let r = [list[0] + 6.0, y + 4.0, list[2] - 12.0, ROW_H - 2.0];
         if r[1] + r[3] >= list[1] && r[1] <= list[1] + list[3] {
             let on = self.sel == Some(Sel::Background);
-            let hov = ui.hit(r) && inside(ui.mouse, list);
+            let hov = view.hit(ui, r);
             if on {
                 ui.fill(r, 8.0, accent, 0.22);
             } else if hov {
@@ -1338,7 +1441,7 @@ impl Composer {
                 ui.fill(*mark, 8.0, accent, 0.25);
             }
         }
-        ui.pop_clip();
+        view.end(ui);
 
         // the dragged layer follows the pointer
         if let Some(d) = self.drag.as_mut() {
@@ -2275,20 +2378,9 @@ impl Composer {
 
         // the settings scroll under the header
         let list = [area[0] + 1.0, y, area[2] - 1.0, area[1] + area[3] - y];
-        let max_scroll = (self.insp_height - list[3] + 12.0).max(0.0);
-        if ui.scroll != 0.0 && inside(ui.mouse, list) {
-            self.insp_scroll += ui.scroll;
-        }
-        self.insp_scroll = self.insp_scroll.clamp(0.0, max_scroll);
-        let off = ui.ease(9_002, self.insp_scroll, 18.0);
-        // what is scrolled out of the list takes no clicks
-        let (mouse, click) = (ui.mouse, ui.click);
-        if !inside(ui.mouse, list) {
-            ui.mouse = [-1000.0; 2];
-            ui.click = false;
-        }
-        ui.push_clip(list);
-        let mut f = Form::new(x, list[1] + 14.0 - off, cw, 36.0);
+        // (what is scrolled out of the list takes no clicks: the fence)
+        let page = widgets::scroll_area(ui, list, self.insp_height + 12.0, &mut self.insp_scroll).fence(ui);
+        let mut f = Form::new(x, list[1] + 14.0 - page.offset, cw, 36.0);
         let start = f.y;
         let mut open: Option<(PickTarget, [f32; 3], f32)> = None;
 
@@ -2451,9 +2543,7 @@ impl Composer {
             }
         }
         self.insp_height = f.y - start + 40.0;
-        ui.pop_clip();
-        ui.mouse = mouse;
-        ui.click = click;
+        page.end(ui);
         if let Some((target, c, ay)) = open {
             self.open_picker(target, c, ay);
         }
@@ -2861,18 +2951,8 @@ impl Composer {
         }
         // the sliders scroll between the presets and the reset button; what is scrolled out takes no clicks
         let list = [r[0], r[1] + 92.0, r[2], r[3] - 92.0 - 56.0];
-        let max_scroll = (self.glass_height - list[3] + 8.0).max(0.0);
-        if ui.scroll != 0.0 && inside(ui.mouse, list) {
-            self.glass_scroll += ui.scroll;
-        }
-        self.glass_scroll = self.glass_scroll.clamp(0.0, max_scroll);
-        let (mouse, click) = (ui.mouse, ui.click);
-        if !inside(ui.mouse, list) {
-            ui.mouse = [-1000.0; 2];
-            ui.click = false;
-        }
-        ui.push_clip(list);
-        let mut f = Form::new(r[0] + 16.0, list[1] + 14.0 - self.glass_scroll, r[2] - 32.0, 34.0);
+        let page = widgets::scroll_area(ui, list, self.glass_height + 8.0, &mut self.glass_scroll).fence(ui);
+        let mut f = Form::new(r[0] + 16.0, list[1] + 14.0 - page.offset, r[2] - 32.0, 34.0);
         let start = f.y;
         for (title, rows) in tune_groups() {
             f.note(ui, title, true);
@@ -2890,9 +2970,7 @@ impl Composer {
         // the plate shape is global and only a view: no document keeps it
         pick(ui, &mut f, "Plate", &mut t.plate, Shape::ALL, Shape::label);
         self.glass_height = f.y - start + 14.0;
-        ui.pop_clip();
-        ui.mouse = mouse;
-        ui.click = click;
+        page.end(ui);
         let reset = [r[0] + 16.0, r[1] + r[3] - 44.0, r[2] - 32.0, 30.0];
         if ui.icon_button(reset, "rotate-ccw", "Reset the glass", false) {
             t = GlassTune::default();
@@ -3033,6 +3111,7 @@ impl Composer {
         glass.push(Item::new(420, "Reset the glass").enabled(t != GlassTune::default()));
         vec![
             Menu::new("File", vec![
+                Item::new(4, "New icon…"),
                 Item::new(1, "Export PNGs").enabled(has_doc),
                 Item::new(2, "Build icon theme"),
                 Item::sep(),
@@ -3104,6 +3183,11 @@ impl Composer {
             1 => self.export_png(),
             2 => self.start_build(),
             3 => host.quit = true,
+            4 => {
+                self.left_tab = 1;
+                self.naming = true;
+                self.new_name.clear();
+            }
             10 => self.undo_step(),
             11 => self.redo_step(),
             1000..=1099 => {
@@ -4088,6 +4172,22 @@ mod tests {
         assert_eq!(svg_of(&r), original, "back to the original");
         r.app.undo_step();
         assert_ne!(svg_of(&r), original, "and Undo brings the flip back");
+    }
+
+    #[test]
+    fn a_new_icon_starts_empty_with_a_drawing_and_any_icon_of_the_pack_opens() {
+        let mut r = Rig::new();
+        r.app.new_icon("My Icon");
+        r.frame();
+        let d = r.app.doc.as_ref().expect("a document");
+        assert_eq!(d.name, "my-icon");
+        assert_eq!(d.nodes.len(), 1, "a drawing layer to begin on");
+        r.app.icon_set = 1;
+        r.app.ensure_all();
+        let n = r.app.all.as_ref().unwrap().0.len();
+        assert!(n > r.app.entries.len(), "the pack has more icons than there are applications ({n})");
+        r.app.open("folder");
+        assert_eq!(r.app.doc.as_ref().map(|d| d.name.as_str()), Some("folder"));
     }
 
     #[test]

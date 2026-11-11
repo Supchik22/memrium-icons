@@ -2944,7 +2944,7 @@ impl Composer {
         let mut t = before;
         let bw = (r[2] - 32.0 - 4.0 * 4.0) / 5.0;
         for (i, (name, preset)) in GLASS_PRESETS.iter().enumerate() {
-            let preset = GlassTune { plate: before.plate, ..*preset };
+            let preset = GlassTune { plate: before.plate, clear: before.clear, colour_clear: before.colour_clear, ..*preset };
             if ui.button([r[0] + 16.0 + i as f32 * (bw + 4.0), r[1] + 52.0, bw, 28.0], name, t == preset) {
                 t = preset;
             }
@@ -3103,7 +3103,7 @@ impl Composer {
         let has_doc = self.doc.is_some();
         let has_pick = !self.picked().is_empty();
         let t = self.tune;
-        let mut glass: Vec<Item> = GLASS_PRESETS.iter().enumerate().map(|(i, (name, p))| Item::new(100 + i as u32, *name).checked(t == GlassTune { plate: t.plate, ..*p })).collect();
+        let mut glass: Vec<Item> = GLASS_PRESETS.iter().enumerate().map(|(i, (name, p))| Item::new(100 + i as u32, *name).checked(t == GlassTune { plate: t.plate, clear: t.clear, colour_clear: t.colour_clear, ..*p })).collect();
         glass.push(Item::sep());
         glass.push(Item::new(431, "Clear keeps the colours").checked(t.colour_clear));
         glass.push(Item::new(430, "Glass settings…").checked(self.glass_panel));

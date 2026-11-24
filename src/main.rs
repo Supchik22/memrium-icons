@@ -18,7 +18,7 @@ use chebrium::ui::{inside, Cursor, Ui};
 use chebrium::widgets::{self, fit};
 use memrium_de::apps::{self, IconIndex};
 use memrium_de::colour::{hsv_to_rgb, parse_hex, rgb_to_hsv, to_hex};
-use memrium_de::icondoc::{self, Patchable, Appearance, Background, Blend, Drop, FillKind, Blobs, Glass, GlassMode, Gradient, IconDoc, Kind, Props, ShadowKind, Shape};
+use memrium_de::icondoc::{self, Patchable, Appearance, Background, Base, Blend, Drop, FillKind, Blobs, Glass, GlassMode, Gradient, IconDoc, Kind, Props, ShadowKind, Shape};
 use memrium_de::iconrender::{self, import_svg, GlassTune, Renderer, SvgOp, GLASS_PRESETS};
 use memrium_de::wallpapers;
 use std::collections::{HashMap, HashSet};
@@ -1032,6 +1032,32 @@ impl Composer {
         if changed {
             self.touch();
         }
+    }
+
+    /// Look `look` stops being drawn from another look and keeps what that look draws, as its own settings: the plate, the
+    /// glass and the placement of every layer. (What the clear and tinted looks do to the colours of the layers is not a
+    /// setting: taking one of those, the layers keep their own colours.)
+    fn make_unique(&mut self, look: Appearance) {
+        let Some(mut doc) = self.doc.clone() else { return };
+        let (from, by_icon) = doc.source(look);
+        let mut r = Renderer::new();
+        r.tune = self.tune;
+        r.cpu = true;
+        if by_icon {
+            r.tint_override = Some(r.icon_colour(&doc));
+        }
+        let (bg, props) = r.drawn_settings(&doc, from);
+        // (every field is kept, so that the look is not moved by what changes in the others any more)
+        doc.background.pin(look, bg);
+        for (id, p) in props {
+            if let Some(n) = doc.find_mut(id) {
+                n.props_mut().pin(look, p);
+            }
+        }
+        let at = Appearance::ALL.iter().position(|a| *a == look).unwrap_or(0);
+        doc.bases[at] = Base::Own;
+        self.doc = Some(doc);
+        self.touch();
     }
 
     /// The colour of the "tinted by icon" look: by hand, or None to find it from the layers again.
@@ -2553,6 +2579,55 @@ impl Composer {
     fn document_rows(&mut self, ui: &mut Ui<'_>, f: &mut Form, x: f32, open: &mut Option<(PickTarget, [f32; 3], f32)>) {
         f.skip(8.0);
         if let Some(doc) = self.doc.clone() {
+            // where the look on the stage is drawn from: itself, the look it pairs with, or the system's tinted-by-icon
+            section_icon(ui, x, f.y - 4.0, "copy", "Look source");
+            f.skip(18.0);
+            let look = self.look;
+            let twin = match look {
+                Appearance::Default => Appearance::Dark,
+                Appearance::Dark => Appearance::Default,
+                Appearance::ClearLight => Appearance::ClearDark,
+                Appearance::ClearDark => Appearance::ClearLight,
+                Appearance::TintedLight => Appearance::TintedDark,
+                Appearance::TintedDark => Appearance::TintedLight,
+            };
+            let mut options = vec![Base::Own, Base::Look(twin)];
+            let mut names = vec![format!("{} on its own", look.label()), format!("Same as {}", twin.label())];
+            if !look.is_tinted() {
+                options.push(Base::TintedByIcon);
+                names.push("Tinted by icon".to_string());
+            }
+            let at_look = Appearance::ALL.iter().position(|a| *a == look).unwrap_or(0);
+            let mut at = options.iter().position(|b| *b == doc.bases[at_look]).unwrap_or(0);
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            ui.row(f.x, f.y, "Draw from");
+            if ui.segmented([f.x + 110.0, f.y - 15.0, f.cw - 110.0, 30.0], &names, &mut at) {
+                let base = options[at];
+                if let Some(d) = self.doc.as_mut() {
+                    d.bases[at_look] = base;
+                    // (two looks drawn from each other would draw neither: the other goes back to its own)
+                    let at_twin = Appearance::ALL.iter().position(|a| *a == twin).unwrap_or(0);
+                    if base == Base::Look(twin) && d.bases[at_twin] == Base::Look(look) {
+                        d.bases[at_twin] = Base::Own;
+                    }
+                }
+                self.touch();
+            }
+            f.skip(36.0);
+            let note = match doc.bases[at_look] {
+                Base::Own => "This look is drawn from its own settings.".to_string(),
+                Base::Look(a) => format!("Drawn as {} is: what you change in this look is kept, but not shown.", a.label()),
+                Base::TintedByIcon => "Drawn as the look tinted by the icon's colour: what you change here is kept, but not shown.".to_string(),
+            };
+            f.note(ui, &note, false);
+            if doc.bases[at_look] != Base::Own {
+                // the look keeps what it is drawn as now, and is its own from here on
+                if reset_link(ui, f.x + f.cw, f.y + 4.0, "Make unique") {
+                    self.make_unique(look);
+                }
+                f.skip(22.0);
+            }
+            f.skip(8.0);
             section_icon(ui, x, f.y - 4.0, "pipette", "Tinted by icon");
             f.skip(18.0);
             let mut manual = doc.icon_tint.is_some();
@@ -2872,6 +2947,7 @@ fn tune_groups() -> [(&'static str, Vec<TuneRow>); 5] {
             ("Rim light", |t| t.rim, |t, v| t.rim = v, 3.0),
             ("Sheen", |t| t.sheen, |t, v| t.sheen = v, 4.0),
             ("Sharpness", |t| t.sharp, |t, v| t.sharp = v, 2.5),
+            ("Glass edge", |t| t.edge_glow, |t, v| t.edge_glow = v, 2.0),
         ]),
         ("Lens", vec![
             ("Refractivity", |t| t.refraction, |t, v| t.refraction = v, 2.0),
@@ -2944,7 +3020,7 @@ impl Composer {
         let mut t = before;
         let bw = (r[2] - 32.0 - 4.0 * 4.0) / 5.0;
         for (i, (name, preset)) in GLASS_PRESETS.iter().enumerate() {
-            let preset = GlassTune { plate: before.plate, clear: before.clear, colour_clear: before.colour_clear, ..*preset };
+            let preset = GlassTune { plate: before.plate, clear: before.clear, colour_clear: before.colour_clear, dress: before.dress, ..*preset };
             if ui.button([r[0] + 16.0 + i as f32 * (bw + 4.0), r[1] + 52.0, bw, 28.0], name, t == preset) {
                 t = preset;
             }
@@ -2967,6 +3043,7 @@ impl Composer {
         // the clear looks in colour
         f.skip(4.0);
         f.toggle(ui, "Clear keeps colours", &mut t.colour_clear);
+        f.toggle(ui, "Dress plain icons", &mut t.dress);
         // the plate shape is global and only a view: no document keeps it
         pick(ui, &mut f, "Plate", &mut t.plate, Shape::ALL, Shape::label);
         self.glass_height = f.y - start + 14.0;
@@ -3103,9 +3180,10 @@ impl Composer {
         let has_doc = self.doc.is_some();
         let has_pick = !self.picked().is_empty();
         let t = self.tune;
-        let mut glass: Vec<Item> = GLASS_PRESETS.iter().enumerate().map(|(i, (name, p))| Item::new(100 + i as u32, *name).checked(t == GlassTune { plate: t.plate, clear: t.clear, colour_clear: t.colour_clear, ..*p })).collect();
+        let mut glass: Vec<Item> = GLASS_PRESETS.iter().enumerate().map(|(i, (name, p))| Item::new(100 + i as u32, *name).checked(t == GlassTune { plate: t.plate, clear: t.clear, colour_clear: t.colour_clear, dress: t.dress, ..*p })).collect();
         glass.push(Item::sep());
         glass.push(Item::new(431, "Clear keeps the colours").checked(t.colour_clear));
+        glass.push(Item::new(432, "Dress plain icons (default look)").checked(t.dress));
         glass.push(Item::new(430, "Glass settings…").checked(self.glass_panel));
         glass.push(Item::sep());
         glass.push(Item::new(420, "Reset the glass").enabled(t != GlassTune::default()));
@@ -3251,6 +3329,7 @@ impl Composer {
             420 => self.apply_tune(GlassTune::default()),
             430 => self.glass_panel = !self.glass_panel,
             431 => self.apply_tune(GlassTune { colour_clear: !self.tune.colour_clear, ..self.tune }),
+            432 => self.apply_tune(GlassTune { dress: !self.tune.dress, ..self.tune }),
             600..=699 => {
                 if let Some(p) = self.apple_icons.get((id - 600) as usize).cloned() {
                     self.import_apple(&p);

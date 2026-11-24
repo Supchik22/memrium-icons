@@ -17,3 +17,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 resvg = { version = "0.45", default-features = false, features = ["raster-images"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# memrium's copies of the CPU rasteriser of its PDF thumbnails (only their `rust-version` differs: 1.91)
+[patch.crates-io]
+vello_api = { git = "https://github.com/Supchik22/memrium" }
+vello_common = { git = "https://github.com/Supchik22/memrium" }
+vello_cpu = { git = "https://github.com/Supchik22/memrium" }

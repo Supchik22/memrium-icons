@@ -18,8 +18,9 @@ use chebrium::ui::{inside, Cursor, Ui};
 use chebrium::widgets::{self, fit};
 use memrium_de::apps::{self, IconIndex};
 use memrium_de::colour::{hsv_to_rgb, parse_hex, rgb_to_hsv, to_hex};
-use memrium_de::icondoc::{self, Patchable, Appearance, Background, Base, Blend, Drop, FillKind, Blobs, Glass, GlassMode, Gradient, IconDoc, Kind, Props, ShadowKind, Shape};
+use memrium_de::icondoc::{IconContext, self, Patchable, Appearance, Background, Base, Blend, Drop, FillKind, Blobs, Glass, GlassMode, Gradient, IconDoc, Kind, Props, ShadowKind, Shape};
 use memrium_de::iconrender::{self, import_svg, GlassTune, Renderer, SvgOp, GLASS_PRESETS};
+use memrium_de::solid::{self, Form as Shape3, Material, Solid};
 use memrium_de::wallpapers;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -46,6 +47,26 @@ struct Entry {
     icon: String,
 }
 
+/// The links of the source theme for the folder the icon `name` is drawn in (programs when it is in none).
+fn links_of(name: &str) -> (IconContext, Arc<memrium_de::apps::PackLinks>) {
+    for &c in IconContext::ALL.iter() {
+        let links = iconrender::pack_links(SOURCE_THEME, c);
+        if links.canonical(name) != name || !links.links_to(name).is_empty() {
+            return (c, links);
+        }
+    }
+    (IconContext::App, iconrender::pack_links(SOURCE_THEME, IconContext::App))
+}
+
+/// What to open when the icon `name` is asked for: its own document if it has one, else the drawing the source theme
+/// links it to, so that one icon is made for all those names.
+fn open_target(name: &str) -> String {
+    if icondoc::doc_path(name).exists() {
+        return name.to_string();
+    }
+    links_of(name).1.canonical(name).to_string()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Sel {
     Background,
@@ -61,6 +82,7 @@ enum PickTarget {
     GradTo,
     GradBlob(usize),
     IconTint,
+    SolidColour,
     Vec(vector::Target),
 }
 
@@ -101,6 +123,8 @@ struct Job {
     by_icon: bool,
     /// all six looks at the size of the overview, not the one look being edited
     grid: bool,
+    /// 3D objects drawn roughly: something is being dragged
+    draft: bool,
     /// the small copies under the icon are wanted (not in the vector editor, which shows none)
     small: bool,
 }
@@ -174,6 +198,8 @@ struct CanvasDrag {
     props: Props,
     /// the other picked layers, which move and scale along
     others: Vec<(u32, Props)>,
+    /// a 3D object is turned, not moved: how it was turned when the drag began (turn, tilt)
+    turn: Option<[f32; 2]>,
 }
 
 /// A layer being dragged in the list.
@@ -213,6 +239,8 @@ struct Composer {
     insp_height: f32,
     index: IconIndex,
     sources: HashMap<String, Option<Arc<Pic>>>,
+    /// the whole list of the icon's linked names is shown
+    links_all: bool,
     doc: Option<IconDoc>,
     sel: Option<Sel>,
     /// further layers picked with Shift or Ctrl, besides the one in `sel`
@@ -226,6 +254,10 @@ struct Composer {
     redo: Vec<IconDoc>,
     /// the document as it was when the pointer went down: what Undo goes back to if the press changed something
     pending: Option<IconDoc>,
+    /// a 3D object is being turned or changed by a drag: it is drawn roughly until the pointer is up
+    drafting: bool,
+    /// a model being read from a file the user chose
+    model_rx: Option<Receiver<Result<(String, Solid), String>>>,
     /// draws on this thread: layer pictures for the list, hit tests, outlines
     drawer: Renderer,
     jobs: Option<Sender<Job>>,
@@ -459,6 +491,68 @@ fn percent(ui: &mut Ui<'_>, f: &mut Form, label: &str, v: &mut f32) {
     *v = x / 100.0;
 }
 
+/// The colour of a drawing: the mean of what it covers.
+fn average_colour(svg: &str) -> [f32; 3] {
+    let Some(img) = memrium_de::svgedit::rasterize(svg, 48) else { return [0.8; 3] };
+    let (mut sum, mut w) = ([0.0f32; 3], 0.0f32);
+    for p in img.pixels() {
+        let a = p[3] as f32 / 255.0;
+        for k in 0..3 {
+            sum[k] += p[k] as f32 / 255.0 * a;
+        }
+        w += a;
+    }
+    if w < 1e-3 { [0.8; 3] } else { sum.map(|v| v / w) }
+}
+
+/// The rows of a 3D object. Returns where the colour swatch is when it was pressed.
+/// The glass a new 3D object is put on with: only a soft shadow under it, as the drawn objects of the icons have.
+fn solid_glass() -> icondoc::Glass {
+    icondoc::Glass { enabled: true, specular: 0.0, blur: 0.0, refraction: 0.0, translucency: 0.0, shadow_amount: 0.5, ..icondoc::Glass::default() }
+}
+
+fn solid_rows(ui: &mut Ui<'_>, f: &mut Form, x: f32, s: &mut Solid) -> Option<f32> {
+    section_icon(ui, x, f.y - 4.0, "box", &format!("3D: {}", s.form.label()));
+    f.skip(18.0);
+    f.note(ui, "Drag it on the icon to turn it. Alt+drag moves it.", true);
+    pick(ui, f, "Material", &mut s.material, &Material::ALL, Material::label);
+    let mut open = None;
+    if swatch(ui, f, "Colour", Some(s.colour)) {
+        open = Some(f.y - 36.0);
+    }
+    f.slider(ui, "Turn", &mut s.turn, -180.0, 180.0, "°");
+    f.slider(ui, "Tilt", &mut s.tilt, -90.0, 90.0, "°");
+    f.slider(ui, "Roll", &mut s.roll, -180.0, 180.0, "°");
+    if matches!(s.form, Shape3::Slab | Shape3::Star | Shape3::Extrude) {
+        f.slider(ui, "Thickness", &mut s.depth, 0.05, 1.0, "");
+    }
+    if matches!(s.form, Shape3::Cube | Shape3::Cylinder | Shape3::Slab | Shape3::Extrude) {
+        percent(ui, f, "Rounding", &mut s.bevel);
+    }
+    if s.form == Shape3::Blobs {
+        let mut count = s.count as f32;
+        f.slider(ui, "Blobs", &mut count, 1.0, 9.0, "");
+        s.count = count.round() as u32;
+        percent(ui, f, "Merge", &mut s.merge);
+        if ui.icon_button([f.x, f.y - 12.0, f.cw, 28.0], "shuffle", "Another arrangement", false) {
+            s.seed = s.seed.wrapping_add(1);
+        }
+        f.skip(40.0);
+    }
+    if s.material == Material::Glass {
+        f.slider(ui, "Refraction", &mut s.ior, 1.0, 2.4, "");
+        percent(ui, f, "Rainbow", &mut s.dispersion);
+    }
+    if matches!(s.material, Material::Glass | Material::Jelly) {
+        percent(ui, f, "Colour depth", &mut s.density);
+    }
+    percent(ui, f, "Roughness", &mut s.rough);
+    f.slider(ui, "Light", &mut s.light, 0.0, 360.0, "°");
+    percent(ui, f, "Coloured edge", &mut s.fringe);
+    f.skip(8.0);
+    open
+}
+
 /// The Liquid Glass rows of a layer, group or plate.
 fn glass_rows(ui: &mut Ui<'_>, f: &mut Form, g: &mut Glass) {
     f.toggle(ui, "Liquid Glass", &mut g.enabled);
@@ -518,6 +612,7 @@ impl Composer {
             insp_height: 0.0,
             index: IconIndex::build_pack(SOURCE_THEME),
             sources: HashMap::new(),
+            links_all: false,
             doc: None,
             sel: None,
             also: Vec::new(),
@@ -528,6 +623,8 @@ impl Composer {
             undo: Vec::new(),
             redo: Vec::new(),
             pending: None,
+            drafting: false,
+            model_rx: None,
             drawer: Renderer::new(),
             jobs: None,
             results: None,
@@ -664,7 +761,10 @@ impl Composer {
     }
 
     /// Open the document of icon `name`: the saved one, or a new one made from the icon's SVG.
-    fn open(&mut self, name: &str) {
+    fn open(&mut self, asked: &str) {
+        let target = open_target(asked);
+        let name = target.as_str();
+        self.links_all = false;
         self.flush();
         let path = icondoc::doc_path(name);
         let mut stencil: Option<Arc<Pic>> = None;
@@ -682,9 +782,16 @@ impl Composer {
             }
         };
         match doc {
-            Ok(d) => {
+            Ok(mut d) => {
+                // a new document of a folder or a kind of file goes where those are
+                if !path.exists() {
+                    d.context = links_of(name).0;
+                }
                 self.doc = Some(d);
                 self.note.clear();
+                if name != asked {
+                    self.note = format!("{asked} is a link to {name} in {SOURCE_THEME}: one icon for all its names.");
+                }
             }
             Err(e) => {
                 self.note = e;
@@ -1137,7 +1244,7 @@ impl Composer {
             self.sent = Some((self.version, self.look, by_icon));
             match &self.jobs {
                 Some(tx) => {
-                    let _ = tx.send(Job { version: self.version, look: self.look, doc: doc.clone(), flat: self.flat, n: self.n_px(), px: self.px_scale, tune: self.tune, backdrop: self.behind.clone(), behind: Vec::new(), by_icon, grid: false, small: true });
+                    let _ = tx.send(Job { version: self.version, look: self.look, doc: doc.clone(), flat: self.flat, n: self.n_px(), px: self.px_scale, tune: self.tune, backdrop: self.behind.clone(), behind: Vec::new(), by_icon, grid: false, small: true, draft: self.drafting });
                 }
                 None => {
                     let mut r = Renderer::new();
@@ -1145,6 +1252,7 @@ impl Composer {
                     r.tune = self.tune;
                     r.backdrop = self.behind.clone();
                     r.tint_by_icon = by_icon;
+                    r.draft = self.drafting;
                     let img = r.render(&doc, self.look, self.n_px());
                     r.backdrop = None;
                     let small = small_copies(&mut r, &doc, self.look, self.px_scale);
@@ -1157,7 +1265,7 @@ impl Composer {
             self.grid_sent = Some(self.version);
             match &self.jobs {
                 Some(tx) => {
-                    let _ = tx.send(Job { version: self.version, look: self.look, doc, flat: self.flat, n: GRID_N, px: 1.0, tune: self.tune, backdrop: None, behind: self.grid_behind.clone().unwrap_or_default(), by_icon: false, grid: true, small: false });
+                    let _ = tx.send(Job { version: self.version, look: self.look, doc, flat: self.flat, n: GRID_N, px: 1.0, tune: self.tune, backdrop: None, behind: self.grid_behind.clone().unwrap_or_default(), by_icon: false, grid: true, small: false, draft: false });
                 }
                 None => {
                     let mut r = Renderer::new();
@@ -1196,6 +1304,16 @@ impl Composer {
     }
 
     fn poll(&mut self) {
+        if let Some(got) = self.model_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.model_rx = None;
+            match got {
+                Ok((name, s)) => {
+                    self.add_solid(&name, s);
+                    self.note = format!("{name} was added as a 3D object. Drag it on the icon to turn it.");
+                }
+                Err(e) => self.note = e,
+            }
+        }
         let (mut one, mut grid) = (None, None);
         if let Some(rx) = &self.results {
             while let Ok(d) = rx.try_recv() {
@@ -1307,9 +1425,21 @@ impl Composer {
         let ql = self.query.trim().to_lowercase();
         let all_set = self.icon_set == 1 && self.all.is_some();
         let list_of: &[Entry] = if all_set { &self.all.as_ref().expect("listed").0 } else { &self.entries };
-        let rows: Vec<usize> = (0..list_of.len()).filter(|&i| ql.is_empty() || list_of[i].name.to_lowercase().contains(&ql) || list_of[i].icon.to_lowercase().contains(&ql)).collect();
         const H: f32 = 44.0;
         let saved: HashSet<String> = icondoc::saved_names().into_iter().collect();
+        let links: Vec<_> = IconContext::ALL.iter().map(|&c| iconrender::pack_links(SOURCE_THEME, c)).collect();
+        let found = |s: &str| s.to_lowercase().contains(&ql);
+        let rows: Vec<usize> = (0..list_of.len())
+            .filter(|&i| {
+                let icon = list_of[i].icon.as_str();
+                // in the list of the whole pack a link is not a row of its own (unless it has its own document): it is
+                // found under the icon it links to
+                if all_set && !saved.contains(icon) && links.iter().any(|l| l.canonical(icon) != icon) {
+                    return false;
+                }
+                ql.is_empty() || found(&list_of[i].name) || found(icon) || (all_set && links.iter().any(|l| l.links_to(icon).iter().any(|n| found(n))))
+            })
+            .collect();
         let current = self.doc.as_ref().map(|d| d.name.clone());
         let view = widgets::scroll_area(ui, list, rows.len() as f32 * H + 8.0, &mut self.list_scroll);
         let shown = view.rows(H, rows.len());
@@ -1318,7 +1448,7 @@ impl Composer {
             let list_of: &[Entry] = if all_set { &self.all.as_ref().expect("listed").0 } else { &self.entries };
             let (name, icon) = (list_of[i].name.clone(), list_of[i].icon.clone());
             let r = [list[0] + 6.0, view.y(4.0 + k as f32 * H), list[2] - 12.0, H - 2.0];
-            let on = current.as_deref() == Some(icon.as_str());
+            let on = current.as_deref().is_some_and(|c| c == icon || (!saved.contains(&icon) && links.iter().any(|l| l.canonical(&icon) == c)));
             let hov = view.hit(ui, r);
             if on {
                 ui.fill(r, 10.0, accent, 0.20);
@@ -1328,8 +1458,24 @@ impl Composer {
             if let Some(pic) = self.source_pic(&icon) {
                 ui.picture([r[0] + 8.0, r[1] + 5.0, 32.0, 32.0], &pic, [0.0, 0.0, 64.0, 64.0], 1.0);
             }
+            // under the name: what this is a link to, or the other names that go with it
+            let under = links.iter().find_map(|l| {
+                let to = l.canonical(&icon);
+                if to != icon {
+                    return Some(format!("→ {to}"));
+                }
+                match l.links_to(&icon) {
+                    [] => None,
+                    [one] => Some(format!("also {one}")),
+                    [first, rest @ ..] => Some(format!("+{} links: {first}…", rest.len() + 1)),
+                }
+            });
             let label = fit(ui, &name, 13.0, on, r[2] - 70.0);
-            ui.text_raw(r[0] + 50.0, r[1] + 26.0, &label, 13.0, on, ink, 0.92, Align::Left);
+            ui.text_raw(r[0] + 50.0, r[1] + if under.is_some() { 19.0 } else { 26.0 }, &label, 13.0, on, ink, 0.92, Align::Left);
+            if let Some(under) = under {
+                let under = fit(ui, &under, 11.0, false, r[2] - 70.0);
+                ui.text_raw(r[0] + 50.0, r[1] + 34.0, &under, 11.0, false, ink, 0.55, Align::Left);
+            }
             if saved.contains(&icon) {
                 ui.fill([r[0] + r[2] - 18.0, r[1] + r[3] / 2.0 - 3.0, 6.0, 6.0], 3.0, accent, 0.9);
             }
@@ -1640,6 +1786,100 @@ impl Composer {
         }
     }
 
+    /// The 3D object layer `id` holds, if it is one.
+    fn solid_of(&self, id: u32) -> Option<Solid> {
+        match &self.doc.as_ref()?.find(id)?.kind {
+            Kind::Layer(l) => Solid::from_svg(&l.svg),
+            Kind::Group(_) => None,
+        }
+    }
+
+    /// Change the 3D object of layer `id`. It is drawn roughly until the pointer is up.
+    fn set_solid(&mut self, id: u32, s: Solid) {
+        if let Some(Kind::Layer(l)) = self.doc.as_mut().and_then(|d| d.find_mut(id)).map(|n| &mut n.kind) {
+            l.svg = s.to_svg();
+            self.drafting = true;
+            self.touch();
+        }
+    }
+
+    /// A new layer on top that is a 3D object, picked.
+    fn add_solid(&mut self, name: &str, s: Solid) {
+        let Some(d) = self.doc.as_mut() else { return };
+        let before = d.clone();
+        let id = d.next_id;
+        d.next_id += 1;
+        let props = Props { scale: 0.85, glass: solid_glass(), ..Props::default() };
+        d.nodes.push(icondoc::Node { id, name: name.to_string(), kind: Kind::Layer(icondoc::Layer { svg: s.to_svg(), props: icondoc::Variants::new(props) }) });
+        self.undo.push(before);
+        self.redo.clear();
+        self.pending = None;
+        self.sel = Some(Sel::Node(id));
+        self.also.clear();
+        self.touch();
+    }
+
+    /// Each picked flat layer becomes a 3D object: its outlines given thickness, in its colour, where it was.
+    fn extrude_picked(&mut self) {
+        let ids = self.picked();
+        let Some(d) = self.doc.as_mut() else { return };
+        let before = d.clone();
+        let mut changed = false;
+        for id in ids {
+            let Some(node) = d.find_mut(id) else { continue };
+            let Kind::Layer(l) = &node.kind else { continue };
+            if Solid::is(&l.svg) {
+                continue;
+            }
+            let Some((rings, centre, wide)) = solid::outlines(&l.svg) else { continue };
+            let p = node.props().default;
+            let colour = p.fill.or(p.gradient.map(|g| g.a)).unwrap_or_else(|| average_colour(&l.svg));
+            let s = Solid { rings, colour, ..Solid::of(Shape3::Extrude) };
+            // the same place and size as the flat drawing had (the object fills 0.77 of its layer)
+            let props = Props { scale: p.scale * wide / 0.77, offset: [p.offset[0] + centre[0] * p.scale, p.offset[1] + centre[1] * p.scale], fill: None, gradient: None, glass: solid_glass(), ..p };
+            node.kind = Kind::Layer(icondoc::Layer { svg: s.to_svg(), props: icondoc::Variants::new(props) });
+            changed = true;
+        }
+        if changed {
+            self.undo.push(before);
+            self.redo.clear();
+            self.pending = None;
+            self.touch();
+        } else {
+            self.note = "Pick a flat layer with a closed shape to make it 3D.".to_string();
+        }
+    }
+
+    /// Ask for a model file in the desktop's file dialog and read it on a thread of its own.
+    fn import_model(&mut self) {
+        let (tx, rx) = channel();
+        self.model_rx = Some(rx);
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let files = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("memrium_files"))).filter(|p| p.exists()).unwrap_or_else(|| "memrium_files".into());
+            let filter = "3D models\x1fg:*.obj\x1fg:*.stl\x1fg:*.glb\x1fg:*.gltf\x1fg:*.OBJ\x1fg:*.STL\x1fg:*.GLB";
+            let out = std::process::Command::new(files).args(["--choose", "open", "--title", "Import a 3D model", "--filter", filter]).stdin(std::process::Stdio::null()).output();
+            let answer = match out {
+                Err(e) => Err(format!("The file dialog did not open: {e}")),
+                Ok(o) => {
+                    let text = String::from_utf8_lossy(&o.stdout).to_string();
+                    let path = text.lines().rev().find(|l| l.starts_with('{')).and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok()).and_then(|j| j["paths"][0].as_str().map(std::path::PathBuf::from));
+                    match path {
+                        None => Err(String::new()),
+                        Some(p) => solid::import(&p).map(|(points, faces)| {
+                            let name = p.file_stem().map_or("Model".to_string(), |n| n.to_string_lossy().to_string());
+                            (name, Solid { form: Shape3::Model, material: Material::Plastic, colour: [0.86, 0.88, 0.92], points, faces, turn: 30.0, tilt: 20.0, ..Solid::default() })
+                        }),
+                    }
+                }
+            };
+            let _ = tx.send(answer);
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+    }
+
     /// Put the picked layers back in the middle at their own size.
     fn centre_picked(&mut self) {
         for id in self.picked() {
@@ -1923,7 +2163,7 @@ impl Composer {
             let room = stage[1] + stage[3] - (by + big) - 30.0 - 50.0 - STRIP_H;
             let sizes: Vec<&(u32, Arc<Pic>)> = sh.small.iter().filter(|(n, _)| *n as f32 <= room.max(40.0)).collect();
             if !sizes.is_empty() {
-                let total: f32 = sizes.iter().map(|(n, _)| *n as f32 + 28.0).sum::<f32>() - 28.0;
+                let total: f32 = sizes.iter().map(|(n, _)| *n as f32 + 24.0).sum::<f32>() - 24.0;
                 let mut sx = stage[0] + stage[2] / 2.0 - total / 2.0;
                 let row_h = sizes[0].0 as f32;
                 for (n, pic) in sizes {
@@ -2096,7 +2336,9 @@ impl Composer {
     /// The row along the bottom of the stage with the icon in every look (light above in the overview, here light then dark);
     /// a click takes a look to the stage.
     fn draw_strip(&mut self, ui: &mut Ui<'_>, stage: [f32; 4], sc: [f32; 3]) {
-        let (accent, l, gap) = (ui.accent, STRIP_N, 22.0);
+        let (accent, l) = (ui.accent, STRIP_N);
+        // roomy gaps between the tiles, as wide as the stage lets them be
+        let gap = ((stage[2] - 40.0 - 7.0 * l) / 6.0).clamp(22.0, 44.0);
         let total = 7.0 * l + 6.0 * gap;
         let x0 = stage[0] + stage[2] / 2.0 - total / 2.0;
         let y = stage[1] + stage[3] - 50.0 - 22.0 - l;
@@ -2188,6 +2430,19 @@ impl Composer {
 
         // moving or scaling what is being dragged
         let fit = iconrender::plate_fit();
+        if let Some(CanvasDrag { id, from, turn: Some(t0), .. }) = self.cdrag.as_ref().map(|c| CanvasDrag { others: Vec::new(), ..*c }) {
+            if ui.held {
+                if let Some(mut s) = self.solid_of(id) {
+                    let (dx, dy) = (ui.mouse[0] - from[0], ui.mouse[1] - from[1]);
+                    s.turn = (t0[0] + dx * 0.6 + 180.0).rem_euclid(360.0) - 180.0;
+                    s.tilt = (t0[1] + dy * 0.6).clamp(-90.0, 90.0);
+                    self.set_solid(id, s);
+                }
+                ui.want_cursor(Cursor::Move);
+                return;
+            }
+            self.cdrag = None;
+        }
         if let Some(cd) = &self.cdrag {
             if ui.held {
                 let (id, scale, from, start) = (cd.id, cd.scale, cd.from, cd.props);
@@ -2269,7 +2524,7 @@ impl Composer {
                 if let Some(Sel::Node(id)) = self.sel {
                     if let Some(p) = self.props_of(id) {
                         let others = self.also.iter().filter_map(|&o| Some((o, self.props_of(o)?))).collect();
-                        self.cdrag = Some(CanvasDrag { id, scale: true, from: ui.mouse, props: p, others });
+                        self.cdrag = Some(CanvasDrag { id, scale: true, from: ui.mouse, props: p, others, turn: None });
                     }
                 }
                 return;
@@ -2294,7 +2549,9 @@ impl Composer {
                     if self.picked().contains(&id) {
                         if let Some(p) = self.props_of(id) {
                             let others = self.also.iter().filter_map(|&o| Some((o, self.props_of(o)?))).collect();
-                            self.cdrag = Some(CanvasDrag { id, scale: false, from: ui.mouse, props: p, others });
+                            // a 3D object turns under the pointer; Alt moves it
+                            let turn = self.solid_of(id).filter(|_| !ui.mods.alt && self.also.is_empty()).map(|s| [s.turn, s.tilt]);
+                            self.cdrag = Some(CanvasDrag { id, scale: false, from: ui.mouse, props: p, others, turn });
                         }
                     }
                 }
@@ -2421,12 +2678,23 @@ impl Composer {
                         self.touch();
                     }
                     let is_group = matches!(node.kind, Kind::Group(_));
+                    let solid_now = self.solid_of(id);
+                    if let Some(s) = &solid_now {
+                        let mut s = s.clone();
+                        let was = s.clone();
+                        if let Some(at) = solid_rows(ui, &mut f, x, &mut s) {
+                            open = Some((PickTarget::SolidColour, s.colour, at));
+                        }
+                        if s != was {
+                            self.set_solid(id, s);
+                        }
+                    }
                     let before = iconrender::effective_props(node, self.look);
                     let mut p = before;
 
                     section_icon(ui, x, f.y - 4.0, "palette", "Color");
                     f.skip(18.0);
-                    if !is_group {
+                    if !is_group && solid_now.is_none() {
                         // the layer's own colours, one colour, or a gradient
                         let mut mode = if p.gradient.is_some() { 2 } else if p.fill.is_some() { 1 } else { 0 };
                         ui.row(f.x, f.y, "Paint");
@@ -2497,16 +2765,19 @@ impl Composer {
                         p.blend = Blend::ALL[(at + step).rem_euclid(Blend::ALL.len() as i32) as usize];
                     }
 
-                    f.skip(8.0);
-                    section_icon(ui, x, f.y - 4.0, "sparkles", "Liquid Glass");
-                    f.skip(18.0);
-                    if is_group {
-                        pick(ui, &mut f, "Mode", &mut p.glass_mode, GlassMode::ALL, GlassMode::label);
-                    }
-                    if is_group && p.glass_mode == GlassMode::Individual {
-                        f.note(ui, "Each layer in the group has its own glass.", true);
-                    } else {
-                        glass_rows(ui, &mut f, &mut p.glass);
+                    // (a 3D object has the same glass as a flat layer: its shadow, rim and the rest)
+                    {
+                        f.skip(8.0);
+                        section_icon(ui, x, f.y - 4.0, "sparkles", "Liquid Glass");
+                        f.skip(18.0);
+                        if is_group {
+                            pick(ui, &mut f, "Mode", &mut p.glass_mode, GlassMode::ALL, GlassMode::label);
+                        }
+                        if is_group && p.glass_mode == GlassMode::Individual {
+                            f.note(ui, "Each layer in the group has its own glass.", true);
+                        } else {
+                            glass_rows(ui, &mut f, &mut p.glass);
+                        }
                     }
 
                     f.skip(8.0);
@@ -2532,6 +2803,12 @@ impl Composer {
                     f.skip(40.0);
                     if let Some(o) = op {
                         self.svg_op(o);
+                    }
+                    if !is_group && solid_now.is_none() && ui.icon_button([f.x, f.y - 12.0, f.cw, 28.0], "box", "Make 3D", false) {
+                        self.extrude_picked();
+                    }
+                    if !is_group && solid_now.is_none() {
+                        f.skip(40.0);
                     }
                     if centre {
                         self.centre_picked();
@@ -2576,6 +2853,47 @@ impl Composer {
     }
 
     /// Settings of the whole icon: the empty border, the colour of the tinted looks.
+    /// The other names the source theme has for this icon: the theme written from the document has them all, except
+    /// those with a document of their own (a click opens it).
+    fn link_rows(&mut self, ui: &mut Ui<'_>, f: &mut Form, x: f32) {
+        const SHOWN: usize = 10;
+        let Some((name, context)) = self.doc.as_ref().map(|d| (d.name.clone(), d.context)) else { return };
+        let links = iconrender::pack_links(SOURCE_THEME, context);
+        let others: Vec<String> = links.family(&name).into_iter().filter(|n| *n != name).map(str::to_string).collect();
+        if others.is_empty() {
+            return;
+        }
+        section_icon(ui, x, f.y - 4.0, "copy", "Papirus links");
+        f.skip(18.0);
+        let canon = links.canonical(&name);
+        let theirs = canon != name && icondoc::doc_path(canon).exists();
+        let count = others.iter().filter(|n| !icondoc::doc_path(n).exists()).count();
+        let note = if theirs { format!("{canon} has its own icon, which takes the other names.") } else { format!("This icon is used for {count} more names:") };
+        f.note(ui, &note, false);
+        let mut open = None;
+        let shown = if self.links_all { others.len() } else { others.len().min(SHOWN) };
+        for other in &others[..shown] {
+            let own = icondoc::doc_path(other).exists();
+            let label = fit(ui, other, 12.0, false, f.cw - 90.0);
+            ui.text_raw(f.x + 8.0, f.y, &label, 12.0, false, ui.ink, 0.75, Align::Left);
+            if own && reset_link(ui, f.x + f.cw, f.y + 4.0, "own icon") {
+                open = Some(other.clone());
+            }
+            f.skip(19.0);
+        }
+        if others.len() > SHOWN {
+            let label = if self.links_all { "Show fewer".to_string() } else { format!("Show all {}", others.len()) };
+            if reset_link(ui, f.x + f.cw, f.y + 4.0, &label) {
+                self.links_all = !self.links_all;
+            }
+            f.skip(22.0);
+        }
+        f.skip(8.0);
+        if let Some(other) = open {
+            self.open(&other);
+        }
+    }
+
     fn document_rows(&mut self, ui: &mut Ui<'_>, f: &mut Form, x: f32, open: &mut Option<(PickTarget, [f32; 3], f32)>) {
         f.skip(8.0);
         if let Some(doc) = self.doc.clone() {
@@ -2652,6 +2970,7 @@ impl Composer {
             }
             f.skip(8.0);
         }
+        self.link_rows(ui, f, x);
         section_icon(ui, x, f.y - 4.0, "image", "Icon");
         f.skip(18.0);
         f.toggle(ui, "Live in the shell", &mut self.live);
@@ -2718,6 +3037,14 @@ impl Composer {
                 }
             }
             PickTarget::IconTint => self.set_icon_tint(Some(rgb)),
+            PickTarget::SolidColour => {
+                if let Some(Sel::Node(id)) = self.sel {
+                    if let Some(mut s) = self.solid_of(id) {
+                        s.colour = rgb;
+                        self.set_solid(id, s);
+                    }
+                }
+            }
             PickTarget::LayerFill => {
                 if let Some(Sel::Node(id)) = self.sel {
                     if let Some(mut p) = self.props_of(id) {
@@ -3240,6 +3567,13 @@ impl Composer {
                 Item::new(21, if self.confirm_reset_all { "Reset all icons: choose again to confirm" } else { "Reset all icons" }),
             ] }),
             Menu::new("Glass", glass),
+            Menu::new("3D", {
+                let mut v: Vec<Item> = Shape3::BUILT_IN.iter().enumerate().map(|(i, f)| Item::new(700 + i as u32, &format!("Add {}", f.label().to_lowercase())).enabled(has_doc)).collect();
+                v.push(Item::sep());
+                v.push(Item::new(710, "Make the picked layer 3D").enabled(has_pick));
+                v.push(Item::new(711, "Import a model (OBJ, STL, glTF)…").enabled(has_doc && self.model_rx.is_none()));
+                v
+            }),
             Menu::new("View", vec![
                 Item::new(30, "Zoom in").enabled(self.zoom < 2.0),
                 Item::new(31, "Zoom out").enabled(self.zoom > 0.5),
@@ -3330,6 +3664,13 @@ impl Composer {
             430 => self.glass_panel = !self.glass_panel,
             431 => self.apply_tune(GlassTune { colour_clear: !self.tune.colour_clear, ..self.tune }),
             432 => self.apply_tune(GlassTune { dress: !self.tune.dress, ..self.tune }),
+            700..=709 => {
+                if let Some(form) = Shape3::BUILT_IN.get((id - 700) as usize) {
+                    self.add_solid(form.label(), Solid::of(*form));
+                }
+            }
+            710 => self.extrude_picked(),
+            711 => self.import_model(),
             600..=699 => {
                 if let Some(p) = self.apple_icons.get((id - 600) as usize).cloned() {
                     self.import_apple(&p);
@@ -3383,7 +3724,9 @@ impl App for Composer {
                     renderer.tune = job.tune;
                     renderer.backdrop = job.backdrop;
                     renderer.tint_by_icon = job.by_icon;
+                    renderer.draft = job.draft;
                     let img = renderer.render(&job.doc, job.look, job.n);
+                    renderer.draft = false;
                     // the small copies are not on the wallpaper, so they are drawn without it
                     renderer.backdrop = None;
                     let small = if job.small { small_copies(&mut renderer, &job.doc, job.look, job.px) } else { Vec::new() };
@@ -3761,6 +4104,11 @@ impl App for Composer {
         }
         // a press that changed the document is one step of history
         if !ui.held {
+            // the drag is over: the 3D objects are drawn properly
+            if self.drafting {
+                self.drafting = false;
+                self.version += 1;
+            }
             if let Some(before) = self.pending.take() {
                 if self.doc.as_ref().is_some_and(|d| *d != before) {
                     self.undo.push(before);
@@ -4254,6 +4602,42 @@ mod tests {
     }
 
     #[test]
+    fn a_3d_object_is_added_turned_by_dragging_and_a_flat_layer_becomes_3d() {
+        let mut r = Rig::new();
+        let mut host = Host::default();
+        let flat = r.app.doc.as_ref().unwrap().layers()[0].id;
+        r.app.bar_action(700, &mut host);
+        let Some(Sel::Node(cube)) = r.app.sel else { panic!("the new object is picked") };
+        let s = r.app.solid_of(cube).expect("a 3D object");
+        r.frame();
+        r.frame();
+        if let Ok(path) = std::env::var("SOLID_SHOT") {
+            std::env::set_var("TMP_SHOT", path);
+            r.frame();
+            std::env::remove_var("TMP_SHOT");
+        }
+        // a drag on it turns it
+        let c = [r.app.big_rect[0] + r.app.big_rect[2] / 2.0, r.app.big_rect[1] + r.app.big_rect[3] / 2.0];
+        r.state.pointer_move(c);
+        r.frame();
+        r.state.pointer_down(c);
+        r.frame();
+        r.state.pointer_move([c[0] + 40.0, c[1]]);
+        r.frame();
+        assert!(r.app.drafting, "drawn roughly while it turns");
+        r.state.pointer_up();
+        r.frame();
+        let turned = r.app.solid_of(cube).unwrap();
+        assert!((turned.turn - s.turn).abs() > 10.0, "{} -> {}", s.turn, turned.turn);
+        assert!(!r.app.drafting);
+        r.app.sel = Some(Sel::Node(flat));
+        r.app.extrude_picked();
+        assert_eq!(r.app.solid_of(flat).map(|s| s.form), Some(Shape3::Extrude));
+        r.app.undo_step();
+        assert!(r.app.solid_of(flat).is_none(), "undo makes it flat again");
+    }
+
+    #[test]
     fn a_new_icon_starts_empty_with_a_drawing_and_any_icon_of_the_pack_opens() {
         let mut r = Rig::new();
         r.app.new_icon("My Icon");
@@ -4266,7 +4650,8 @@ mod tests {
         let n = r.app.all.as_ref().unwrap().0.len();
         assert!(n > r.app.entries.len(), "the pack has more icons than there are applications ({n})");
         r.app.open("folder");
-        assert_eq!(r.app.doc.as_ref().map(|d| d.name.as_str()), Some("folder"));
+        // (Papirus has "folder" as a link to the folder of its default colour: that drawing is opened)
+        assert_eq!(r.app.doc.as_ref().map(|d| d.name.clone()), Some(open_target("folder")));
     }
 
     #[test]

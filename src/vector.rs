@@ -13,8 +13,8 @@ use chebrium::appmenu::Item;
 use chebrium::draw::Align;
 use chebrium::picture::Pic;
 use chebrium::ui::{inside, Cursor, Ui};
-use memrium_de::colour::{hsv_to_rgb, to_hex};
-use memrium_de::icondoc::Blobs;
+use memrium_core::colour::{hsv_to_rgb, to_hex};
+use memrium_core::icondoc::Blobs;
 use resvg::{tiny_skia, usvg};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -2698,7 +2698,7 @@ fn colour_swatch(ui: &mut Ui<'_>, r: [f32; 4], c: C) -> bool {
 }
 
 fn shift_hue(c: C) -> C {
-    let hsv = memrium_de::colour::rgb_to_hsv(c);
+    let hsv = memrium_core::colour::rgb_to_hsv(c);
     hsv_to_rgb([(hsv[0] + 40.0) % 360.0, hsv[1], (hsv[2] * 0.75).max(0.2)])
 }
 
@@ -2960,7 +2960,7 @@ mod tests {
         let back = Drawing::from_svg(&svg).expect("reads its own svg");
         assert_eq!(back, d);
         // and it is a picture
-        let img = memrium_de::svgedit::rasterize(&svg, 128).expect("renders");
+        let img = memrium_core::svgedit::rasterize(&svg, 128).expect("renders");
         assert!(img.pixels().any(|p| p[3] > 200));
     }
 

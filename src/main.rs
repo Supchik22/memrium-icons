@@ -1,8 +1,8 @@
 //! Memrium Icons: an icon composer. An icon of your applications (a Papirus one, say) is opened as a stack of layers on a
 //! plate. Every layer and group has its colour, opacity and blend mode, its Liquid Glass (shadow, frosting, bending,
 //! translucency, edge light) and its place; the plate has a shape and colours; and there is a look for a dark theme and a
-//! single-colour one. Documents are saved in the `.memicon` format (`memrium_de::icondoc`); "Build icon theme" writes them as
-//! an icon theme that every program can use. Drawing is `memrium_de::iconrender`.
+//! single-colour one. Documents are saved in the `.memicon` format (`memrium_core::icondoc`); "Build icon theme" writes them as
+//! an icon theme that every program can use. Drawing is `memrium_core::iconrender`.
 //!
 //!   memrium_icons [icon-name]
 
@@ -16,12 +16,12 @@ use chebrium::input::KeyMods;
 use chebrium::picture::Pic;
 use chebrium::ui::{inside, Cursor, Ui};
 use chebrium::widgets::{self, fit};
-use memrium_de::apps::{self, IconIndex};
-use memrium_de::colour::{hsv_to_rgb, parse_hex, rgb_to_hsv, to_hex};
-use memrium_de::icondoc::{IconContext, self, Patchable, Appearance, Background, Base, Blend, Drop, FillKind, Blobs, Glass, GlassMode, Gradient, IconDoc, Kind, Props, ShadowKind, Shape};
-use memrium_de::iconrender::{self, import_svg, GlassTune, Renderer, SvgOp, GLASS_PRESETS};
-use memrium_de::solid::{self, Form as Shape3, Material, Solid};
-use memrium_de::wallpapers;
+use memrium_core::apps::{self, IconIndex};
+use memrium_core::colour::{hsv_to_rgb, parse_hex, rgb_to_hsv, to_hex};
+use memrium_core::icondoc::{IconContext, self, Patchable, Appearance, Background, Base, Blend, Drop, FillKind, Blobs, Glass, GlassMode, Gradient, IconDoc, Kind, Props, ShadowKind, Shape};
+use memrium_core::iconrender::{self, import_svg, GlassTune, Renderer, SvgOp, GLASS_PRESETS};
+use memrium_core::solid::{self, Form as Shape3, Material, Solid};
+use memrium_core::wallpapers;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{
@@ -48,7 +48,7 @@ struct Entry {
 }
 
 /// The links of the source theme for the folder the icon `name` is drawn in (programs when it is in none).
-fn links_of(name: &str) -> (IconContext, Arc<memrium_de::apps::PackLinks>) {
+fn links_of(name: &str) -> (IconContext, Arc<memrium_core::apps::PackLinks>) {
     for &c in IconContext::ALL.iter() {
         let links = iconrender::pack_links(SOURCE_THEME, c);
         if links.canonical(name) != name || !links.links_to(name).is_empty() {
@@ -493,7 +493,7 @@ fn percent(ui: &mut Ui<'_>, f: &mut Form, label: &str, v: &mut f32) {
 
 /// The colour of a drawing: the mean of what it covers.
 fn average_colour(svg: &str) -> [f32; 3] {
-    let Some(img) = memrium_de::svgedit::rasterize(svg, 48) else { return [0.8; 3] };
+    let Some(img) = memrium_core::svgedit::rasterize(svg, 48) else { return [0.8; 3] };
     let (mut sum, mut w) = ([0.0f32; 3], 0.0f32);
     for p in img.pixels() {
         let a = p[3] as f32 / 255.0;
@@ -594,8 +594,8 @@ impl Composer {
         }
         entries.sort_by_key(|e| e.name.to_lowercase());
         let home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
-        let apple_icons = memrium_de::appleicon::find_icons(&[home.join("Desktop"), home.join("Downloads")]);
-        let opened_apple = first.as_deref().map(std::path::Path::new).filter(|p| memrium_de::appleicon::is_icon_dir(p)).map(|p| p.to_path_buf());
+        let apple_icons = memrium_core::appleicon::find_icons(&[home.join("Desktop"), home.join("Downloads")]);
+        let opened_apple = first.as_deref().map(std::path::Path::new).filter(|p| memrium_core::appleicon::is_icon_dir(p)).map(|p| p.to_path_buf());
         let first = first.filter(|f| opened_apple.is_none() || f.is_empty()).or_else(|| icondoc::saved_names().into_iter().next()).or_else(|| entries.first().map(|e| e.icon.clone()));
         let mut c = Composer {
             entries,
@@ -693,7 +693,7 @@ impl Composer {
 
     /// Make a document of an Apple `.icon` folder and open it (what was open stays in Undo).
     fn import_apple(&mut self, dir: &std::path::Path) {
-        match memrium_de::appleicon::import(dir) {
+        match memrium_core::appleicon::import(dir) {
             Ok(doc) => {
                 self.flush();
                 if let Some(old) = self.doc.take() {
@@ -3952,7 +3952,7 @@ impl App for Composer {
                 return;
             }
         }
-        let Some(c) = memrium_de::svgedit::parse_colour(text.split_whitespace().next().unwrap_or("")).or_else(|| parse_hex(text.trim())) else { return };
+        let Some(c) = memrium_core::svgedit::parse_colour(text.split_whitespace().next().unwrap_or("")).or_else(|| parse_hex(text.trim())) else { return };
         if let Some(pk) = self.picker.as_mut() {
             pk.hsv = rgb_to_hsv(c);
             pk.hex = to_hex(c);

@@ -1661,7 +1661,7 @@ impl Composer {
 
         // what can be done with the selected layer
         let tools = [area[0] + 10.0, area[1] + area[3] - tools_h + 10.0, area[2] - 20.0, tools_h - 20.0];
-        ui.fill([area[0], tools[1] - 10.0, area[2], 1.0], 0.0, ink, 0.09);
+        chebrium::widgets::hline(ui, [area[0], tools[1] - 10.0, area[2], 1.0]);
         let picked = self.picked();
         let sel = picked.first().copied();
         let is_group = picked.len() == 1 && sel.and_then(|id| self.doc.as_ref()?.find(id)).is_some_and(|n| matches!(n.kind, Kind::Group(_)));
@@ -3227,7 +3227,7 @@ impl Composer {
     fn draw_bar(&mut self, ui: &mut Ui<'_>, bar: [f32; 4]) {
         let (ink, accent) = (ui.ink, ui.accent);
         self.panel_bg(ui, bar);
-        ui.fill([bar[0], bar[1], bar[2], 1.0], 0.0, ink, 0.09);
+        chebrium::widgets::hline(ui, [bar[0], bar[1], bar[2], 1.0]);
         let w = bar[2];
         if let Some(job) = &self.build {
             let frac = (job.done as f32 / job.total.max(1) as f32).clamp(0.0, 1.0);
@@ -3318,7 +3318,7 @@ impl Composer {
         ui.fill(r, 14.0, card_color(dark), 0.985);
         // the title bar: it carries the window about
         let bar = [r[0], r[1], r[2], 40.0];
-        ui.fill([r[0], r[1] + 39.0, r[2], 1.0], 0.0, ink, 0.10);
+        chebrium::widgets::hline(ui, [r[0], r[1] + 39.0, r[2], 1.0]);
         ui.glyph(r[0] + 22.0, r[1] + 20.0, 15.0, "sparkles", ink, 0.7);
         ui.text(r[0] + 40.0, r[1] + 25.0, "Glass of every icon", 13.5, true, ink, 0.95, Align::Left);
         let close = [r[0] + r[2] - 34.0, r[1] + 8.0, 24.0, 24.0];
@@ -3389,7 +3389,7 @@ impl Composer {
         let (ink, accent) = (ui.ink, ui.accent);
         let strip = [0.0, 0.0, w, MENU_H];
         self.panel_bg(ui, strip);
-        ui.fill([0.0, MENU_H - 1.0, w, 1.0], 0.0, ink, 0.10);
+        chebrium::widgets::hline(ui, [0.0, MENU_H - 1.0, w, 1.0]);
         let menus = self.bar_menus();
         let mut x = 8.0;
         let mut titles: Vec<[f32; 4]> = Vec::new();
@@ -3460,7 +3460,7 @@ impl Composer {
         let mut sub_at = None;
         for (i, it) in items.iter().enumerate() {
             if it.separator {
-                ui.fill([x + 10.0, yy + SEP / 2.0, w - 20.0, 1.0], 0.0, ink, 0.12);
+                chebrium::widgets::hline(ui, [x + 10.0, yy + SEP / 2.0, w - 20.0, 1.0]);
                 yy += SEP;
                 continue;
             }

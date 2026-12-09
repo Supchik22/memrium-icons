@@ -2210,7 +2210,7 @@ impl Editor {
             let major = (pos / label - (pos / label).round()).abs() < 1e-4;
             let len = if major { t * 0.65 } else { t * 0.3 };
             ui.fill([sx, top[1] + t - len, 1.0, len], 0.0, ink, 0.45);
-            ui.fill([left[0] + t - len, sy, len, 1.0], 0.0, ink, 0.45);
+            chebrium::widgets::hline(ui, [left[0] + t - len, sy, len, 1.0]);
             if major {
                 let text = format!("{}", pos as i32);
                 ui.text(sx + 3.0, top[1] + 8.5, &text, 8.5, false, ink, 0.6, Align::Left);

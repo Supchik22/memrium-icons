@@ -3,7 +3,7 @@ name = "memrium-icons"
 version = "0.1.0"
 edition = "2021"
 description = "An icon composer: layers, groups, Liquid Glass, blend modes, icon theme export."
-license = "MIT"
+license = "GPL-3.0-or-later"
 repository = "https://github.com/Supchik22/memrium-icons"
 
 [[bin]]

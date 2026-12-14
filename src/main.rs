@@ -464,7 +464,7 @@ fn blob_rows(ui: &mut Ui<'_>, f: &mut Form, blobs: &mut Blobs, sel: &mut usize) 
         *sel = blobs.count as usize - 1;
         changed = true;
     }
-    if ui.button([f.x + 118.0 + w, f.y - 15.0, w, 30.0], "Remove", false) && blobs.count > 1 {
+    if ui.danger_button([f.x + 118.0 + w, f.y - 15.0, w, 30.0], "Remove") && blobs.count > 1 {
         blobs.remove(*sel);
         changed = true;
     }
